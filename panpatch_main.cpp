@@ -167,8 +167,11 @@ void help(char** argv) {
        << "                                 recovery cannot check.  A gap fill is held to it only on the real sequence it" << endl
        << "                                 replaces beside its gap, which it may not fall short of by more than N.  0 disables [10000]" << endl
        << "        --min-swap-change N      Excise a swap whose donor sequence differs from the target sequence it replaces" << endl
-       << "                                 by fewer than N bases (edit distance).  A near-identical donor cannot be fixing" << endl
-       << "                                 a structural error, and only exchanges a few bases.  0 disables [100]" << endl
+       << "                                 by fewer than N bases (edit distance) in every --swap-change-window of it.  A" << endl
+       << "                                 near-identical donor cannot be fixing a structural error, and only exchanges a" << endl
+       << "                                 few bases or short indels.  0 disables [300]" << endl
+       << "        --swap-change-window N   Count --min-swap-change in any N bp of the replaced sequence, so that edits" << endl
+       << "                                 scattered over a long swap do not add up to a change.  0 counts the whole swap [2000]" << endl
        << "        --no-patch-fasta FILE    More sequences no graft may replace or put in, besides the built-in rDNA" << endl
        << "                                 unit.  A graft whose replaced or inserted sequence, as a whole or in any 10kb" << endl
        << "                                 window, shares >= --no-patch-kmer-fraction of its (distinct, sampled) k-mers" << endl
@@ -230,7 +233,8 @@ int main(int argc, char** argv) {
     int64_t graft_complexity_min_bp = 2000;
     int64_t max_graft_pieces = 1;
     int64_t max_swap_size_change = 10000;
-    int64_t min_swap_change = 100;
+    int64_t min_swap_change = 300;
+    int64_t swap_change_window = 2000;
     double min_donor_fraction = 0.2;
     int64_t max_chance_anchor = 100;
     int64_t error_bed_end_margin = 0;
@@ -273,6 +277,7 @@ int main(int argc, char** argv) {
             {"max-graft-pieces", required_argument, 0, 1016},
             {"max-swap-size-change", required_argument, 0, 1017},
             {"min-swap-change", required_argument, 0, 1022},
+            {"swap-change-window", required_argument, 0, 1029},
             {"min-donor-fraction", required_argument, 0, 1026},
             {"max-chance-anchor", required_argument, 0, 1027},
             {"error-bed-end-margin", required_argument, 0, 1021},
@@ -408,6 +413,9 @@ int main(int argc, char** argv) {
         case 1022:
             min_swap_change = int_arg("--min-swap-change", optarg);
             break;
+        case 1029:
+            swap_change_window = int_arg("--swap-change-window", optarg);
+            break;
         case 1026:
             min_donor_fraction = num_arg("--min-donor-fraction", optarg);
             break;
@@ -486,6 +494,7 @@ int main(int argc, char** argv) {
     if (error_bed_max_len < 0) { cerr << "[panpatch] error: --error-bed-max-len must be >= 0" << endl; return 1; }
     if (max_swap_size_change < 0) { cerr << "[panpatch] error: --max-swap-size-change must be >= 0" << endl; return 1; }
     if (min_swap_change < 0) { cerr << "[panpatch] error: --min-swap-change must be >= 0" << endl; return 1; }
+    if (swap_change_window < 0) { cerr << "[panpatch] error: --swap-change-window must be >= 0" << endl; return 1; }
     if (min_donor_fraction < 0 || min_donor_fraction > 1) { cerr << "[panpatch] error: --min-donor-fraction must be in [0,1]" << endl; return 1; }
     if (max_telomere_patch < 0) { cerr << "[panpatch] error: --max-telomere-patch (-M) must be >= 0" << endl; return 1; }
     if (max_subtelomere_graft < 0) { cerr << "[panpatch] error: --max-subtelomere-graft must be >= 0" << endl; return 1; }
@@ -774,7 +783,8 @@ int main(int argc, char** argv) {
                                    min_flank, flank_window, patch_gap, excised_nonN,
                                    max_graft_size_change, min_graft_complexity, graft_complexity_window,
                                    graft_complexity_min_bp, max_graft_pieces, max_swap_size_change, min_swap_change,
-                                   no_patch_p, dedup_recovery, &dedup_ranges, min_donor_fraction, max_chance_anchor);
+                                   no_patch_p, dedup_recovery, &dedup_ranges, min_donor_fraction, max_chance_anchor,
+                                   swap_change_window);
 
         // final consistency guard: a patch that would write any sequence twice or out of order (see
         // patch_reuses_sequence) reverts the contig, whatever else passed
