@@ -310,7 +310,10 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
                                 double min_donor_fraction = 0.0,
                                 // excise a graft (gap fill or swap) still joined to its donor on a chance match
                                 // of at most this many bp, out of line with it (--max-chance-anchor; 0: off)
-                                int64_t max_chance_anchor = 0);
+                                int64_t max_chance_anchor = 0,
+                                // measure min_swap_change in windows of this many bp of the replaced sequence
+                                // (--swap-change-window; 0: over the whole swap)
+                                int64_t swap_change_window = 0);
 
 // return the input intervals unmodified if it failed to find a reasonable patch
 bool revert_bad_patch(const PathHandleGraph* graph,

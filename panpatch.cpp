@@ -2834,6 +2834,106 @@ static int64_t bounded_edit_distance(const string& a, const string& b, int64_t c
     return cap;
 }
 
+// The most edits (as bounded_edit_distance) that an alignment of a with b puts in any window bp of a, or cap if it is
+// cap or more: --min-swap-change's measure, so that a long swap whose few differences lie scattered over it is not
+// taken for one that changes something.  The alignment runs through the 31-mers that a and b each have once, and
+// that lie in a run of at least 10 such on one diagonal (an exact match of 40bp or more: in a tandem repeat, a 31-mer
+// can occur once in each and still pair different copies, and a chain through it would double the change), a longest
+// chain of them in order on both; it aligns each stretch between two of them end to end, and a stretch's edits
+// are spread evenly over its bases of a.  A stretch longer than window is aligned with a cap that lets its edits reach
+// cap per window (at most 20000, so one that long and that different may come out under cap).  No window can hold
+// more edits than the whole: when the edit distance of the whole is under cap, it is the answer, and *whole is set
+// (an alignment through anchors only ever counts more, and in a repeat can count far more: on the HPRC pilot, 2.3kb at
+// a contig end that differ at 56 bases came out over 300).  window <= 0, or a no longer than window: the whole too
+static int64_t max_window_edits(const string& a, const string& b, int64_t window, int64_t cap, bool* whole) {
+    *whole = true;
+    if (cap <= 0) return 0;
+    const int64_t n = a.size(), m = b.size();
+    int64_t total = bounded_edit_distance(a, b, cap);
+    if (window <= 0 || n <= window || total < cap) return total;
+    *whole = false;
+    const int K = 31;
+    const int64_t SEG_CAP_MAX = 20000;
+    // each sequence's (k-mer, start), sorted
+    auto kmers = [&](const string& s) {
+        vector<pair<uint64_t, int64_t>> v;
+        v.reserve(s.size());
+        const uint64_t mask = (1ULL << (2 * K)) - 1;
+        uint64_t x = 0;
+        int len = 0;
+        for (int64_t i = 0; i < (int64_t)s.size(); ++i) {
+            int c = -1;
+            switch (toupper(s[i])) { case 'A': c = 0; break; case 'C': c = 1; break; case 'G': c = 2; break; case 'T': c = 3; break; }
+            if (c < 0) { len = 0; x = 0; continue; }
+            x = ((x << 2) | (uint64_t)c) & mask;
+            if (++len >= K) v.emplace_back(x, i - K + 1);
+        }
+        sort(v.begin(), v.end());
+        return v;
+    };
+    vector<pair<uint64_t, int64_t>> ka = kmers(a), kb = kmers(b);
+    // anchors: the k-mers that occur once in each, as (start in a, start in b)
+    vector<pair<int64_t, int64_t>> anchors;
+    for (size_t i = 0, j = 0; i < ka.size() && j < kb.size();) {
+        if (ka[i].first < kb[j].first) { ++i; continue; }
+        if (kb[j].first < ka[i].first) { ++j; continue; }
+        size_t i1 = i, j1 = j;
+        while (i1 < ka.size() && ka[i1].first == ka[i].first) ++i1;
+        while (j1 < kb.size() && kb[j1].first == ka[i].first) ++j1;
+        if (i1 - i == 1 && j1 - j == 1) anchors.emplace_back(ka[i].second, kb[j].second);
+        i = i1; j = j1;
+    }
+    // only those in a run of RUN on one diagonal (consecutive starts in both)
+    sort(anchors.begin(), anchors.end());
+    const size_t RUN = 10;
+    {
+        vector<pair<int64_t, int64_t>> kept;
+        for (size_t s = 0, e; s < anchors.size(); s = e) {
+            for (e = s + 1; e < anchors.size() && anchors[e].first == anchors[e - 1].first + 1 &&
+                            anchors[e].second == anchors[e - 1].second + 1; ++e) {}
+            if (e - s >= RUN) kept.insert(kept.end(), anchors.begin() + s, anchors.begin() + e);
+        }
+        anchors.swap(kept);
+    }
+    // the longest chain of them increasing in both (their starts in a are distinct, so sorted they increase in a)
+    vector<int64_t> tail_b, tail_idx, parent(anchors.size(), -1);
+    for (size_t t = 0; t < anchors.size(); ++t) {
+        size_t p = lower_bound(tail_b.begin(), tail_b.end(), anchors[t].second) - tail_b.begin();
+        if (p > 0) parent[t] = tail_idx[p - 1];
+        if (p == tail_b.size()) { tail_b.push_back(anchors[t].second); tail_idx.push_back(t); }
+        else { tail_b[p] = anchors[t].second; tail_idx[p] = t; }
+    }
+    vector<pair<int64_t, int64_t>> chain;
+    for (int64_t t = tail_idx.empty() ? -1 : tail_idx.back(); t >= 0; t = parent[t]) chain.push_back(anchors[t]);
+    reverse(chain.begin(), chain.end());
+    // the edits of each stretch between two anchors (from one's start to the next's), spread over its bases of a
+    vector<double> spread(n, 0.0);
+    auto stretch = [&](int64_t a0, int64_t a1, int64_t b0, int64_t b1) {
+        int64_t la = a1 - a0, lb = b1 - b0;
+        if (la == lb && equal(a.begin() + a0, a.begin() + a1, b.begin() + b0,
+                              [](char x, char y) { return toupper(x) == toupper(y); })) return;
+        int64_t e;
+        if (la == 0 || lb == 0) {
+            e = max(la, lb);
+        } else {
+            int64_t sc = min({max(la, lb), SEG_CAP_MAX, cap * (1 + la / window)});
+            e = bounded_edit_distance(a.substr(a0, la), b.substr(b0, lb), sc);
+        }
+        if (la == 0) { spread[min(a0, n - 1)] += e; return; }
+        for (int64_t k = a0; k < a1; ++k) spread[k] += (double)e / la;
+    };
+    int64_t pa = 0, pb = 0;
+    for (const auto& c : chain) { stretch(pa, c.first, pb, c.second); pa = c.first; pb = c.second; }
+    stretch(pa, n, pb, m);
+    double best = 0.0, run = 0.0;
+    for (int64_t k = 0; k < n; ++k) {
+        run += spread[k];
+        if (k >= window) run -= spread[k - window];
+        if (k >= window - 1) best = max(best, run);
+    }
+    return min(cap, (int64_t)(best + 1e-6));
+}
+
 // Partial-patch cleanup (run before revert_bad_patch).  For each foreign interior graft of the shape
 // [C-piece | foreign run | same-C-piece], excise it -- drop the foreign run and merge the two flanking
 // C-pieces, splicing C's own sequence back in -- when it is a repeat-region misjoin by either test:
@@ -2856,7 +2956,8 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
                                 int64_t min_swap_change, const NoPatch* no_patch, double min_dedup,
                                 unordered_map<path_handle_t, vector<pair<int64_t, int64_t>>>* dedup_ranges,
                                 double min_donor_fraction,
-                                int64_t max_chance_anchor) {
+                                int64_t max_chance_anchor,
+                                int64_t swap_change_window) {
     unordered_map<path_handle_t, unordered_map<step_handle_t, int64_t>> posidx;   // step -> forward pos, per contig (path is stable)
     auto pos_of = [&](path_handle_t C) -> unordered_map<step_handle_t, int64_t>& {
         auto it = posidx.find(C);
@@ -3092,20 +3193,25 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
                  : equal(removed.begin(), removed.end(), inserted.begin(),
                          [](char a, char b) { return toupper(a) == toupper(b); }));
             // a swap whose donor differs from the target sequence it replaces at fewer than min_swap_change bases
-            // (edit distance) is not made either.  Read QC flags mostly structural errors (collapses, false
-            // duplications, misjoins), which a donor that agrees with the target almost everywhere cannot be
-            // fixing: it only exchanges a few bases.  On the HPRC pilot, at the bases such swaps changed, HiFi reads
-            // backed the target far more often than the donor, and some swaps copied in the other haplotype's
-            // allele.  Judged right after an identical donor, before the tests and guards, as it is nearly one
+            // (edit distance) in every swap_change_window bp of it (0: in all) is not made either.  Read QC flags
+            // mostly structural errors (collapses, false duplications, misjoins), which a donor that agrees with the
+            // target almost everywhere cannot be fixing: it only exchanges a few bases, or a few short indels.  On
+            // the HPRC pilot, at the bases such swaps changed, HiFi reads backed the target far more often than the
+            // donor, and some swaps copied in the other haplotype's allele; at a threshold of 100, two swaps (297 and
+            // 185 kb, 115 and 181 edits) each put in a 110 or 125bp deletion that no read had.  A long swap could
+            // pass on differences scattered over it (a donor of the other haplotype differs at about a base per kb),
+            // so a swap that reaches the threshold in all is counted again in windows.  Judged right after an
+            // identical donor, before the tests and guards, as it is nearly one
             bool is_swap = nonN == (int64_t)removed.size();
             int64_t swap_edits = -1;
+            bool whole_swap = true;   // swap_edits counts the whole swap, not its windows
             if (min_swap_change > 0 && is_swap && !same_seq) {
                 if (get<2>(intervals[i])) {
                     string rc(inserted.rbegin(), inserted.rend());
                     for (char& c : rc) c = comp(c);
-                    swap_edits = bounded_edit_distance(removed, rc, min_swap_change);
+                    swap_edits = max_window_edits(removed, rc, swap_change_window, min_swap_change, &whole_swap);
                 } else {
-                    swap_edits = bounded_edit_distance(removed, inserted, min_swap_change);
+                    swap_edits = max_window_edits(removed, inserted, swap_change_window, min_swap_change, &whole_swap);
                 }
             }
             bool near_identical = swap_edits >= 0 && swap_edits < min_swap_change;
@@ -3144,6 +3250,9 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
                 ostringstream rs; rs << fixed << setprecision(1);
                 if (!patch_gap)    rs << "gap-fill excluded by --patch-types";
                 else if (same_seq) rs << "donor sequence is identical to the target's: nothing to patch";
+                else if (near_identical && !whole_swap) rs << "near-identical swap: changes at most " << swap_edits
+                                      << "bp (edit distance) in any " << swap_change_window
+                                      << "bp (--swap-change-window) < --min-swap-change " << min_swap_change;
                 else if (near_identical) rs << "near-identical swap: changes " << swap_edits
                                       << "bp (edit distance) < --min-swap-change " << min_swap_change;
                 else if (unverifiable && no_patch_hit) rs << "the " << (np_removed >= np_inserted ? "replaced" : "inserted")

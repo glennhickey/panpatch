@@ -780,8 +780,9 @@ for base, (walks, args, truth) in gv_cases.items():
 #   cj_far   - as cj_left, but what the donor has before 3 (13) is longer than the 100kb searched for the node they
 #              share in line: the join cannot be moved, and the fill is not made (cj_far_off: made, without 13)
 #   cj_swap  - frag 0 1 2 3 11 7 8 with 11 flagged (--error-bed), 3 a chance match at its edge; donor 0 1 2 5 3 12 7 8,
-#              12 being 11 with a SNP every 100bp (a swap the other tests pass).  A swap's join is not moved (that
-#              would replace frag's sequence outside its flagged interval), so the swap is not made (cj_swap_off: made)
+#              12 being 11 with a SNP every 100bp (a swap the other tests pass, once --min-swap-change 0 lets its
+#              scattered SNPs through).  A swap's join is not moved (that would replace frag's sequence outside its
+#              flagged interval), so the swap is not made (cj_swap_off: made)
 cj_rng = random.Random(19)
 cj_rnd = lambda n: ''.join(cj_rng.choice('ACGT') for _ in range(n))
 cj_nodes = {0: cj_rnd(10000), 1: cj_rnd(10000), 2: cj_rnd(150), 3: 'TA', 4: 'N' * 1000, 5: cj_rnd(9985), 6: cj_rnd(5000),
@@ -832,12 +833,12 @@ cj_cases = {
                       'donor#1#ctg#0\t121150\t126152\t+\n'
                       'frag#1#ctg#0\t21152\t41152\t+\n'
                       '\n')),
-    'cj_swap'      : (cj_swap, '--error-bed cj_swap.errors.bed', (
+    'cj_swap'      : (cj_swap, '--error-bed cj_swap.errors.bed --min-swap-change 0', (
                       'ctg\t1\tgap-fill\tfrag#1#ctg#0\t55152\tdonor#1#ctg#0\t65137\t15000\t67.2\t100.0\t100.0\trejected\tjoins its donor on a 2bp chance match (9985bp of the donor out of line with it; --max-chance-anchor 100) (unverifiable)\t20152\t35152\n'
                       '#Unpatched (input contig) on ctg for frag#1:\n'
                       'frag#1#ctg#0\t0\t55152\t+\n'
                       '\n')),
-    'cj_swap_off'  : (cj_swap, '--error-bed cj_swap.errors.bed --max-chance-anchor 0', (
+    'cj_swap_off'  : (cj_swap, '--error-bed cj_swap.errors.bed --min-swap-change 0 --max-chance-anchor 0', (
                       'ctg\t1\tgap-fill\tfrag#1#ctg#0\t55152\tdonor#1#ctg#0\t65137\t15000\t67.2\t100.0\t100.0\taccepted\t.\t20152\t35152\n'
                       '#Patched assembly on ctg for frag#1:\n'
                       'frag#1#ctg#0\t0\t20150\t+\n'
@@ -1345,17 +1346,76 @@ rg_case('rg_no_patch_off', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-chan
 # ... and a FASTA of other sequence leaves the swap alone
 rg_case('rg_no_patch_other', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 0 --no-patch-fasta rg_no_patch_other.fa',
         'frag#1#ctg\t20000\t30000\n', {'ctg_hap_1': '+1 +2 +6 +4 +5'})
-# --min-swap-change: by default that swap is not made, as it changes only 33 bases (edit distance).  A threshold of
-# 33 lets it through and 34 does not; a donor with a substitution every 90bp (111 of them) gets through by default
+# --min-swap-change: by default that swap is not made, as it changes only 33 bases (edit distance), at most 7 in any
+# 2kb (--swap-change-window).  A swap is counted in windows only when the whole reaches the threshold (no window can
+# hold more): a threshold of 7 lets it through and 8 does not; over the whole swap (window 0), 33 and 34
 rg_case('rg_near_identical', rg_n, rg_w, '-r frag -s frag -s donor', 'frag#1#ctg\t20000\t30000\n',
-        {'frag#1#ctg#0': '+1 +2 +3 +4 +5'}, ['near-identical swap: changes 33bp (edit distance) < --min-swap-change 100'])
-rg_case('rg_near_identical_33', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 33', 'frag#1#ctg\t20000\t30000\n',
+        {'frag#1#ctg#0': '+1 +2 +3 +4 +5'}, ['near-identical swap: changes 33bp (edit distance) < --min-swap-change 300'])
+rg_case('rg_near_identical_7', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 7', 'frag#1#ctg\t20000\t30000\n',
         {'ctg_hap_1': '+1 +2 +6 +4 +5'})
-rg_case('rg_near_identical_34', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 34', 'frag#1#ctg\t20000\t30000\n',
-        {'frag#1#ctg#0': '+1 +2 +3 +4 +5'}, ['near-identical swap: changes 33bp (edit distance) < --min-swap-change 34'])
-rg_n[7] = ''.join({'A': 'C', 'C': 'G', 'G': 'T', 'T': 'A'}.get(c, c) if i % 90 == 45 else c for i, c in enumerate(rg_n[3]))
+rg_case('rg_near_identical_8', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 8', 'frag#1#ctg\t20000\t30000\n',
+        {'frag#1#ctg#0': '+1 +2 +3 +4 +5'},
+        ['near-identical swap: changes at most 7bp (edit distance) in any 2000bp (--swap-change-window) < --min-swap-change 8'])
+rg_case('rg_near_identical_33', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 33 --swap-change-window 0',
+        'frag#1#ctg\t20000\t30000\n', {'ctg_hap_1': '+1 +2 +6 +4 +5'})
+rg_case('rg_near_identical_34', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 34 --swap-change-window 0',
+        'frag#1#ctg\t20000\t30000\n', {'frag#1#ctg#0': '+1 +2 +3 +4 +5'},
+        ['near-identical swap: changes 33bp (edit distance) < --min-swap-change 34'])
+# a donor that differs from frag's 3 in one 1kb block (7) is swapped in by default.  One with a substitution every 90bp
+# (10: 111 in all, at most 22 in any 2kb) is not at --min-swap-change 100, nor one with two 150bp deletions 5kb apart
+# (11: 300 in all) by default; counted over the whole swap, each gets through
+rg_n[7] = rg_n[3][:4000] + rg_rnd(1790, 1000) + rg_n[3][5000:]
+rg_n[10] = ''.join({'A': 'C', 'C': 'G', 'G': 'T', 'T': 'A'}.get(c, c) if i % 90 == 45 else c for i, c in enumerate(rg_n[3]))
+rg_n[11] = rg_n[3][:2000] + rg_n[3][2150:7000] + rg_n[3][7150:]
 rg_case('rg_swap_change', rg_n, [('frag', 1, 'ctg', rg_fwd([1, 2, 3, 4, 5])), ('donor', 1, 'ctg', rg_fwd([1, 2, 7, 4, 5]))],
         '-r frag -s frag -s donor', 'frag#1#ctg\t20000\t30000\n', {'ctg_hap_1': '+1 +2 +7 +4 +5'})
+rg_w = [('frag', 1, 'ctg', rg_fwd([1, 2, 3, 4, 5])), ('donor', 1, 'ctg', rg_fwd([1, 2, 10, 4, 5]))]
+rg_case('rg_swap_scattered', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 100', 'frag#1#ctg\t20000\t30000\n',
+        {'frag#1#ctg#0': '+1 +2 +3 +4 +5'},
+        ['near-identical swap: changes at most 22bp (edit distance) in any 2000bp (--swap-change-window) < --min-swap-change 100'])
+rg_case('rg_swap_scattered_whole', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 100 --swap-change-window 0',
+        'frag#1#ctg\t20000\t30000\n', {'ctg_hap_1': '+1 +2 +10 +4 +5'})
+rg_w = [('frag', 1, 'ctg', rg_fwd([1, 2, 3, 4, 5])), ('donor', 1, 'ctg', rg_fwd([1, 2, 11, 4, 5]))]
+rg_case('rg_swap_two_deletions', rg_n, rg_w, '-r frag -s frag -s donor', 'frag#1#ctg\t20000\t30000\n',
+        {'frag#1#ctg#0': '+1 +2 +3 +4 +5'},
+        ['near-identical swap: changes at most 150bp (edit distance) in any 2000bp (--swap-change-window) < --min-swap-change 300'])
+rg_case('rg_swap_two_deletions_whole', rg_n, rg_w, '-r frag -s frag -s donor --swap-change-window 0',
+        'frag#1#ctg\t20000\t30000\n', {'ctg_hap_1': '+1 +2 +11 +4 +5'})
+# the edits are counted on an alignment through 31-mers that each sequence has once, but in a tandem repeat such a
+# 31-mer can still pair different copies: 12 is 3 with a 13bp-unit VNTR inside it, and 13 the donor's, with copies
+# of some units inserted and their sources changed, and a substitution every 100bp outside the VNTR (280 edits in
+# all).  Only anchors in a run of 10 on one diagonal are used, so it changes 214bp in the worst 2kb; through every
+# unique 31-mer, the chain makes it 261 (and --min-swap-change 240 would pass it)
+def rg_vntr(seed):
+    r = random.Random(seed)
+    rnd = lambda n: ''.join(r.choice('ACGT') for _ in range(n))
+    base = rnd(13)
+    def unit():
+        u = list(base)
+        for _ in range(r.choice([0, 0, 1, 1, 2])):
+            u[r.randrange(13)] = r.choice('ACGT')
+        return ''.join(u)
+    units = [unit() for _ in range(50)]
+    ins = sorted(r.sample(range(1, 50), 5))
+    nu, srcs = list(units), {}
+    for p in ins:
+        q = r.randrange(0, 46); n = r.choice([2, 3, 4])
+        srcs[p] = units[q:q + n]
+        for t in range(q, q + n):
+            if r.random() < 0.5:
+                u = list(nu[t]); u[r.randrange(13)] = r.choice('ACGT'); nu[t] = ''.join(u)
+    new_units = []
+    for k, u in enumerate(nu):
+        new_units += srcs.get(k, [])
+        new_units.append(u)
+    fl, fr = rnd(4000), rnd(4000)
+    return fl + ''.join(units) + fr, rg_snp100(fl) + ''.join(new_units) + rg_snp100(fr)
+rg_snp100 = lambda seq: ''.join({'A': 'C', 'C': 'G', 'G': 'T', 'T': 'A'}.get(c, c) if i % 100 == 50 else c for i, c in enumerate(seq))
+rg_n[12], rg_n[13] = rg_vntr(24)
+rg_w = [('frag', 1, 'ctg', rg_fwd([1, 2, 12, 4, 5])), ('donor', 1, 'ctg', rg_fwd([1, 2, 13, 4, 5]))]
+rg_case('rg_swap_vntr', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 240', 'frag#1#ctg\t20000\t28650\n',
+        {'frag#1#ctg#0': '+1 +2 +12 +4 +5'},
+        ['near-identical swap: changes at most 214bp (edit distance) in any 2000bp (--swap-change-window) < --min-swap-change 240'])
 # --min-donor-fraction: no patch from a donor contig (or the piece of one the graph holds) shorter than that fraction of
 # the target contig it would patch.  frag gets 200kb more at each end (8, 9), so that swap's donor (50kb) is under a
 # fifth of frag (450kb) and over a tenth.  --flank-window 10000 keeps the flank test to the donor's 1 and 5
@@ -1389,7 +1449,7 @@ rg_n = rg_K({k: 600 + k for k in range(1, 9)}, 10000); rg_n[9] = rg_snp(rg_n[4])
 rg_case('rg_near_identical_reverse', rg_n, [('x', 0, 'chrX', rg_fwd(range(1, 9))), ('frag', 1, 'ctg', ['-%d' % k for k in range(8, 0, -1)]),
                                             ('donor', 1, 'ctg', rg_fwd([1, 2, 3, 9, 5, 6, 7, 8]))],
         '-r x -s frag -s donor', 'frag#1#ctg\t40000\t50000\n', {'frag#1#ctg#0': '-8 -7 -6 -5 -4 -3 -2 -1'},
-        ['near-identical swap: changes 33bp (edit distance) < --min-swap-change 100'])
+        ['near-identical swap: changes 33bp (edit distance) < --min-swap-change 300'])
 # ... and a tip graft (tip_extension's, allowed by --max-subtelomere-graft 5000) is dropped too: one whose donor
 # sequence ends in no-patch sequence (8, in place of the donor's 6), and one whose target end is (frag's own 7,
 # past the gap; the donor's tip is the same with and without the FASTA)
@@ -1426,14 +1486,15 @@ rg_case('rg_rdna_same', rg_n, [('frag', 1, 'ctg', rg_fwd([1, 2, 3, 4, 5])), ('do
         '-r frag -s frag -s donor', 'frag#1#ctg\t20000\t30000\n',
         {'frag#1#ctg#0': '+1 +2 +3 +4 +5'}, ["donor sequence is identical to the target's: nothing to patch"])
 # 5kb of rDNA inside a 40kb swap is 1/8 of the graft's k-mers, but half of those in its first 10kb window: the
-# window catches it, and --no-patch-kmer-fraction 0.6 lets it through
+# window catches it, and --no-patch-kmer-fraction 0.6 lets it through (--min-swap-change 0, as the donor's SNPs are
+# scattered)
 rg_n = rg_K({1: 1901, 2: 1902, 4: 1904, 5: 1905}, 10000)
 rg_n[3] = rg_rdna[20000:25000] + rg_rnd(1903, 35000)
 rg_n[6] = rg_snp(rg_n[3])
 rg_w = [('frag', 1, 'ctg', rg_fwd([1, 2, 3, 4, 5])), ('donor', 1, 'ctg', rg_fwd([1, 2, 6, 4, 5]))]
-rg_case('rg_rdna_window', rg_n, rg_w, '-r frag -s frag -s donor', 'frag#1#ctg\t20000\t60000\n',
+rg_case('rg_rdna_window', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 0', 'frag#1#ctg\t20000\t60000\n',
         {'frag#1#ctg#0': '+1 +2 +3 +4 +5'}, ['the replaced sequence shares 48.0%'])
-rg_case('rg_rdna_window_fraction', rg_n, rg_w, '-r frag -s frag -s donor --no-patch-kmer-fraction 0.6', 'frag#1#ctg\t20000\t60000\n',
+rg_case('rg_rdna_window_fraction', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 0 --no-patch-kmer-fraction 0.6', 'frag#1#ctg\t20000\t60000\n',
         {'ctg_hap_1': '+1 +2 +6 +4 +5'})
 # an N gap (9) filled with rDNA (the donor's 3): nothing is replaced, so the inserted sequence is judged
 rg_n = rg_K({1: 2001, 2: 2002, 4: 2004, 5: 2005}, 10000)
