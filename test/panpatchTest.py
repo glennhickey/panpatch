@@ -1346,6 +1346,46 @@ rg_case('rg_no_patch_off', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-chan
 # ... and a FASTA of other sequence leaves the swap alone
 rg_case('rg_no_patch_other', rg_n, rg_w, '-r frag -s frag -s donor --min-swap-change 0 --no-patch-fasta rg_no_patch_other.fa',
         'frag#1#ctg\t20000\t30000\n', {'ctg_hap_1': '+1 +2 +6 +4 +5'})
+# --other-contigs: frag's 1kb N gap (9) is filled from the donor's 20kb (3), which frag also has as a small contig of
+# its own, outside this graph (as minigraph-cactus bins it into chrOther).  As HG00329 hap1's chrY gap fill took in its
+# chrY_haplotype1-0000042, the small contig runs on 5kb into frag's sequence beside the gap (4).
+#   rg_other_move      - by default the fill is kept and the contig reported as moved into frag's record
+#   rg_other_reject    - with --contained-contigs reject the fill is not made, and frag keeps its gap
+#   rg_other_partial   - the small contig also has 20kb (7) frag has nowhere: the fill would put in only part of it,
+#                        so it is not made, move or not
+#   rg_other_scattered - the small contig is 3 then 5: every k-mer of it is in frag's record, but not in one piece
+#                        (4 lies between), as with a segmental duplication, so the fill does not take it in whole
+#   rg_other_unrelated - a small contig of other sequence leaves the fill alone
+#   rg_other_off       - and so does no --other-contigs
+oc_n = rg_K({1: 1901, 2: 1902, 3: 1903, 4: 1904, 5: 1905}, 10000); oc_n[3] = rg_rnd(1906, 20000); oc_n[7] = rg_rnd(1907, 20000)
+oc_n[9] = 'N' * 1000
+oc_w = [('frag', 1, 'ctg', rg_fwd([1, 2, 9, 4, 5])), ('donor', 1, 'ctg', rg_fwd([1, 2, 3, 4, 5]))]
+for name, seq in [('rg_other_contained.fa', oc_n[3] + oc_n[4][:5000]), ('rg_other_partial.fa', oc_n[3] + oc_n[7]),
+                  ('rg_other_scattered.fa', oc_n[3] + oc_n[5]),
+                  ('rg_other_unrelated.fa', rg_rnd(1908, 20000))]:
+    with open(name, 'w') as f:
+        f.write('>small\n' + ''.join(seq[i:i + 60] + '\n' for i in range(0, len(seq), 60)))
+rg_case('rg_other_move', oc_n, oc_w, '-r frag -s frag -s donor --other-contigs rg_other_contained.fa', None,
+        {'ctg_hap_1': '+1 +2 +3 +4 +5'},
+        ['\tmoved\tsmall\t25000\tfrag#1#ctg#0\t', '\taccepted\ttaken in whole by the graft at 20000-21000 of frag#1#ctg#0 (100.0',
+         '% of it in one piece of the graft and the 1000000bp either side, ', '% of its k-mers in the graft): its own record is left out'])
+rg_case('rg_other_reject', oc_n, oc_w, '-r frag -s frag -s donor --other-contigs rg_other_contained.fa --contained-contigs reject',
+        None, {'frag#1#ctg#0': '+1 +2 +9 +4 +5'},
+        ['puts in the target\'s contig small (25000bp; 100.0', '% of it in one piece of the graft and the 1000000bp either side), '
+         'which it already has (--contained-contigs reject) (duplicate)'])
+rg_case('rg_other_partial', oc_n, oc_w, '-r frag -s frag -s donor --other-contigs rg_other_partial.fa', None,
+        {'frag#1#ctg#0': '+1 +2 +9 +4 +5'},
+        ['puts in sequence the target already has in its contig small (40000bp; 100.0% of the inserted k-mers), without taking '
+         'the whole contig in (', '% of it in one piece of the graft and the 1000000bp either side, ',
+         '% of its k-mers in the graft; to take it in: >= --contained-fraction 95.0% and >= --duplicate-kmer-fraction 50.0%) (duplicate)'])
+rg_case('rg_other_scattered', oc_n, oc_w, '-r frag -s frag -s donor --other-contigs rg_other_scattered.fa', None,
+        {'frag#1#ctg#0': '+1 +2 +9 +4 +5'},
+        ['puts in sequence the target already has in its contig small (30000bp; 100.0% of the inserted k-mers), without taking '
+         'the whole contig in (6', '% of it in one piece'])
+rg_case('rg_other_unrelated', oc_n, oc_w, '-r frag -s frag -s donor --other-contigs rg_other_unrelated.fa', None,
+        {'ctg_hap_1': '+1 +2 +3 +4 +5'})
+rg_case('rg_other_off', oc_n, oc_w, '-r frag -s frag -s donor', None, {'ctg_hap_1': '+1 +2 +3 +4 +5'})
+temp_files += ['rg_other_contained.fa', 'rg_other_partial.fa', 'rg_other_scattered.fa', 'rg_other_unrelated.fa']
 # --min-swap-change: by default that swap is not made, as it changes only 33 bases (edit distance), at most 7 in any
 # 2kb (--swap-change-window).  A swap is counted in windows only when the whole reaches the threshold (no window can
 # hold more): a threshold of 7 lets it through and 8 does not; over the whole swap (window 0), 33 and 34
