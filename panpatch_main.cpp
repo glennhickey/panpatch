@@ -181,6 +181,20 @@ void help(char** argv) {
        << "        --no-patch-kmer-fraction F  [0.3]" << endl
        << "        --patch-rdna             Let grafts take rDNA: the human rDNA unit (KY962518.1, built in) is otherwise" << endl
        << "                                 a no-patch sequence, its near-identical copies being impossible to verify" << endl
+       << "        --other-contigs FILE     The target's contigs that are in none of these graphs (cactus-panpatch passes" << endl
+       << "                                 the small ones it bins as chrOther).  An interior graft (gap fill or swap) whose" << endl
+       << "                                 inserted sequence shares >= --duplicate-kmer-fraction of its k-mers with one of" << endl
+       << "                                 them puts in sequence the target already has.  If >= --contained-fraction of" << endl
+       << "                                 that contig lies in one piece of the patched record (the graft and 1 Mb either" << endl
+       << "                                 side, by the k-mers each has once), and the graft holds >= --duplicate-kmer-" << endl
+       << "                                 fraction of its k-mers, the graft takes the contig in whole: see --contained-" << endl
+       << "                                 contigs.  Otherwise it would put in part of a contig without taking all of it" << endl
+       << "                                 in, and is not made" << endl
+       << "        --contained-contigs MODE move: keep a graft that takes an --other-contigs contig in whole, and report the" << endl
+       << "                                 contig as moved into the patched record (a \"moved\" row): the caller leaves its" << endl
+       << "                                 own record out.  reject: do not make the graft [move]" << endl
+       << "        --contained-fraction F   [0.95]" << endl
+       << "        --duplicate-kmer-fraction F  [0.5]" << endl
        << "        --max-graft-pieces N     Excise a graft (interior, tip or scaffold bridge) spliced from more than N" << endl
        << "                                 pieces of donor sequence: two donor contigs, or one on both strands or out of" << endl
        << "                                 its order, which no donor has in one piece.  0 disables [1]" << endl
@@ -242,6 +256,10 @@ int main(int argc, char** argv) {
     string no_patch_fasta;
     double no_patch_kmer_fraction = 0.3;
     bool patch_rdna = false;
+    string other_contigs_fasta;
+    string contained_contigs = "move";
+    double contained_fraction = 0.95;
+    double duplicate_kmer_fraction = 0.5;
     optind = 1;
     while (true) {
 
@@ -285,6 +303,10 @@ int main(int argc, char** argv) {
             {"no-patch-fasta", required_argument, 0, 1018},
             {"no-patch-kmer-fraction", required_argument, 0, 1019},
             {"patch-rdna", no_argument, 0, 1020},
+            {"other-contigs", required_argument, 0, 1030},
+            {"contained-contigs", required_argument, 0, 1031},
+            {"contained-fraction", required_argument, 0, 1032},
+            {"duplicate-kmer-fraction", required_argument, 0, 1033},
             {0, 0, 0, 0}
         };
 
@@ -431,6 +453,18 @@ int main(int argc, char** argv) {
         case 1020:
             patch_rdna = true;
             break;
+        case 1030:
+            other_contigs_fasta = optarg;
+            break;
+        case 1031:
+            contained_contigs = optarg;
+            break;
+        case 1032:
+            contained_fraction = num_arg("--contained-fraction", optarg);
+            break;
+        case 1033:
+            duplicate_kmer_fraction = num_arg("--duplicate-kmer-fraction", optarg);
+            break;
         case 1007:
             out_bed_filename = optarg;
             break;
@@ -525,6 +559,28 @@ int main(int argc, char** argv) {
              << no_patch_fasta << ")" << endl;
     }
     const NoPatch* no_patch_p = no_patch.kmers.empty() ? nullptr : &no_patch;
+    if (contained_contigs != "move" && contained_contigs != "reject") {
+        cerr << "[panpatch] error: --contained-contigs must be move or reject" << endl; return 1;
+    }
+    if (!(contained_fraction > 0 && contained_fraction <= 1)) { cerr << "[panpatch] error: --contained-fraction must be in (0,1]" << endl; return 1; }
+    if (!(duplicate_kmer_fraction > 0 && duplicate_kmer_fraction <= 1)) { cerr << "[panpatch] error: --duplicate-kmer-fraction must be in (0,1]" << endl; return 1; }
+    OtherContigs other_contigs;
+    other_contigs.contained = contained_fraction;
+    other_contigs.shared = duplicate_kmer_fraction;
+    other_contigs.reject = contained_contigs == "reject";
+    if (!other_contigs_fasta.empty()) {
+        // (a FASTA with no records is fine: a haplotype the binning left no small contig)
+        int64_t n = load_other_contigs(other_contigs_fasta, other_contigs);
+        if (n < 0) {
+            cerr << "[panpatch] error: cannot open --other-contigs " << other_contigs_fasta << endl;
+            return 1;
+        }
+        if (progress) {
+            cerr << "[panpatch]: " << n << " other target contigs (" << other_contigs.index.size()
+                 << " sampled k-mers) in " << other_contigs_fasta << endl;
+        }
+    }
+    const OtherContigs* other_contigs_p = other_contigs.names.empty() ? nullptr : &other_contigs;
     // one or more input graphs, processed in lexicographic order (report/BED/FASTA are concatenated)
     vector<string> graph_filenames;
     while (optind < argc) graph_filenames.push_back(argv[optind++]);
@@ -784,7 +840,7 @@ int main(int argc, char** argv) {
                                    max_graft_size_change, min_graft_complexity, graft_complexity_window,
                                    graft_complexity_min_bp, max_graft_pieces, max_swap_size_change, min_swap_change,
                                    no_patch_p, dedup_recovery, &dedup_ranges, min_donor_fraction, max_chance_anchor,
-                                   swap_change_window);
+                                   swap_change_window, other_contigs_p);
 
         // final consistency guard: a patch that would write any sequence twice or out of order (see
         // patch_reuses_sequence) reverts the contig, whatever else passed

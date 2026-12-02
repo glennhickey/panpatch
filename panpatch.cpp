@@ -1180,6 +1180,150 @@ double no_patch_fraction(const string& s, const NoPatch* no_patch) {
     return highest;
 }
 
+// the (start, hash, forward) of each k-mer sample_kmers would keep from s, in order along s: forward when the k-mer
+// itself, not its reverse complement, is the canonical one (an odd k is never its own reverse complement)
+static vector<tuple<int64_t, uint64_t, bool>> sampled_kmer_strands(const string& s) {
+    const int K = 31;
+    const uint64_t SAMPLE_MASK = 0xF;   // the same ~1/16 subsample as sample_kmers
+    vector<tuple<int64_t, uint64_t, bool>> sampled;
+    uint64_t fwd = 0, rev = 0, mask = (1ULL << (2 * K)) - 1;
+    int valid = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        int c;
+        switch (s[i]) {
+            case 'A': case 'a': c = 0; break;
+            case 'C': case 'c': c = 1; break;
+            case 'G': case 'g': c = 2; break;
+            case 'T': case 't': c = 3; break;
+            default: c = -1;
+        }
+        if (c < 0) { valid = 0; fwd = rev = 0; continue; }
+        fwd = ((fwd << 2) | (uint64_t)c) & mask;
+        rev = (rev >> 2) | ((uint64_t)(3 - c) << (2 * (K - 1)));
+        if (++valid >= K) {
+            uint64_t h = hash64(min(fwd, rev));
+            if ((h & SAMPLE_MASK) == 0) sampled.push_back(make_tuple((int64_t)i + 1 - K, h, fwd < rev));
+        }
+    }
+    return sampled;
+}
+
+int64_t load_other_contigs(const string& path, OtherContigs& other) {
+    ifstream in(path);
+    if (!in) return -1;
+    string line, name, seq;
+    bool have = false;
+    auto flush = [&]() {
+        if (!have) return;
+        vector<tuple<int64_t, uint64_t, bool>> k = sampled_kmer_strands(seq);
+        vector<uint64_t> distinct;
+        for (const auto& t : k) distinct.push_back(get<1>(t));
+        sort(distinct.begin(), distinct.end());
+        distinct.erase(unique(distinct.begin(), distinct.end()), distinct.end());
+        int32_t id = (int32_t)other.names.size();
+        for (uint64_t x : distinct) other.index[x].push_back(id);
+        other.names.push_back(name);
+        other.lengths.push_back((int64_t)seq.size());
+        other.kmers.push_back(std::move(k));
+        seq.clear();
+    };
+    while (getline(in, line)) {
+        if (!line.empty() && line[0] == '>') {
+            flush();
+            // the record's name: its header up to the first whitespace
+            size_t e = line.find_first_of(" \t\r", 1);
+            name = line.substr(1, e == string::npos ? string::npos : e - 1);
+            have = true;
+            continue;
+        }
+        for (char c : line) if (isalpha((unsigned char)c)) seq += (char)toupper(c);
+    }
+    flush();
+    return (int64_t)other.names.size();
+}
+
+// the fraction of a contig that lies in one piece of a sequence (the record window), judged on their sampled k-mers:
+// each occurrence in the contig is paired with each in the window, and this is the share of the contig's sampled
+// k-mers with a pair on one diagonal of the window (its position less the contig's, on the same strand; plus it, on the
+// other), within a few kb (indels move it).  A repeated k-mer's true copy is on that diagonal, and its other copies
+// scatter off it, so repeats are counted too: in a palindrome or an ampliconic array, the k-mers the contig and the
+// window each have only once can leave a stretch of the contig with none.  It counts k-mers, not the span between the
+// first and last on the diagonal, which a few chance pairs at a scattered contig's ends would stretch to the whole of
+// it.  A k-mer in more than MAX_COPIES places in the window, a tandem array's, is left out of both counts
+static double one_piece_fraction(const vector<tuple<int64_t, uint64_t, bool>>& contig, int64_t contig_len,
+                                 const vector<tuple<int64_t, uint64_t, bool>>& window) {
+    const int64_t BIN = 2000;       // diagonals are binned this wide, and a bin counted with its neighbours
+    const size_t MAX_COPIES = 16;
+    if (contig_len <= 0) return 0.0;
+    unordered_map<uint64_t, vector<pair<int64_t, bool>>> at;    // a window k-mer's places and strands
+    for (const auto& t : window) at[get<1>(t)].push_back(make_pair(get<0>(t), get<2>(t)));
+    auto floor_div = [](int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+    // (other strand, diagonal bin) -> the contig k-mers (indexes into contig) with a pair in it
+    map<pair<bool, int64_t>, vector<int64_t>> bins;
+    int64_t counted = 0;
+    for (size_t i = 0; i < contig.size(); ++i) {
+        const auto& t = contig[i];
+        auto w = at.find(get<1>(t));
+        if (w != at.end() && w->second.size() > MAX_COPIES) continue;
+        ++counted;
+        if (w == at.end()) continue;
+        for (const pair<int64_t, bool>& wp : w->second) {
+            bool other_strand = wp.second != get<2>(t);
+            int64_t diag = other_strand ? wp.first + get<0>(t) : wp.first - get<0>(t);
+            vector<int64_t>& v = bins[make_pair(other_strand, floor_div(diag, BIN))];
+            if (v.empty() || v.back() != (int64_t)i) v.push_back((int64_t)i);   // (i only grows: sorted, no repeats)
+        }
+    }
+    if (counted == 0) return 0.0;
+    int64_t best = 0;
+    for (const auto& b : bins) {
+        // the contig k-mers with a pair in this bin or a neighbour, each counted once
+        vector<int64_t> u = b.second;
+        for (int64_t d : {-1, 1}) {
+            auto n = bins.find(make_pair(b.first.first, b.first.second + d));
+            if (n != bins.end()) u.insert(u.end(), n->second.begin(), n->second.end());
+        }
+        sort(u.begin(), u.end());
+        best = max(best, (int64_t)(unique(u.begin(), u.end()) - u.begin()));
+    }
+    return (double)best / (double)counted;
+}
+
+vector<OtherContigMatch> match_other_contigs(const string& inserted, const string& record_window,
+                                             const OtherContigs& other) {
+    // a graft with fewer distinct sampled k-mers than this (~250 bp) is too short to judge, as in no_patch_fraction
+    const size_t MIN_SAMPLED = 16;
+    vector<OtherContigMatch> out;
+    unordered_set<uint64_t> graft;
+    sample_kmers(inserted, graft);
+    if (graft.size() < MIN_SAMPLED || other.index.empty()) return out;
+    // how many of the graft's k-mers each contig has (a map, so the contigs come out in file order)
+    map<int32_t, int64_t> hits;
+    for (uint64_t k : graft) {
+        auto it = other.index.find(k);
+        if (it != other.index.end()) for (int32_t c : it->second) ++hits[c];
+    }
+    vector<tuple<int64_t, uint64_t, bool>> window;   // the record window's k-mers: sampled on first need
+    bool have_window = false;
+    for (const auto& h : hits) {
+        double share = (double)h.second / (double)graft.size();
+        if (share < other.shared) continue;
+        if (!have_window) { window = sampled_kmer_strands(record_window); have_window = true; }
+        const vector<tuple<int64_t, uint64_t, bool>>& ck = other.kmers[h.first];
+        unordered_set<uint64_t> distinct;
+        int64_t in_graft = 0;
+        for (const auto& t : ck) if (distinct.insert(get<1>(t)).second && graft.count(get<1>(t))) ++in_graft;
+        OtherContigMatch m;
+        m.contig = h.first;
+        m.graft_share = share;
+        m.in_graft = distinct.empty() ? 0.0 : (double)in_graft / (double)distinct.size();
+        m.one_piece = one_piece_fraction(ck, other.lengths[h.first], window);
+        m.contained = m.one_piece >= other.contained && m.in_graft >= other.shared;
+        out.push_back(m);
+    }
+    return out;
+}
+
 // call f(start, code) for each canonical 31-mer of s (its 2-bit code, the lesser of the k-mer's and its reverse
 // complement's), skipping any k-mer that would span a base other than A/C/G/T
 template<typename F> static void for_each_canonical_kmer(const string& s, size_t from, size_t to, F f) {
@@ -2957,7 +3101,8 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
                                 unordered_map<path_handle_t, vector<pair<int64_t, int64_t>>>* dedup_ranges,
                                 double min_donor_fraction,
                                 int64_t max_chance_anchor,
-                                int64_t swap_change_window) {
+                                int64_t swap_change_window,
+                                const OtherContigs* other_contigs) {
     unordered_map<path_handle_t, unordered_map<step_handle_t, int64_t>> posidx;   // step -> forward pos, per contig (path is stable)
     auto pos_of = [&](path_handle_t C) -> unordered_map<step_handle_t, int64_t>& {
         auto it = posidx.find(C);
@@ -3014,11 +3159,18 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
             // (and, for the flank complexity test below, up to complexity_window bp of C either side of it)
             string removed, flank_lo, flank_hi; int64_t p = 0;
             int64_t fw = (min_complexity > 0 && complexity_window > 0) ? complexity_window : 0;
+            // and, for the --other-contigs check, the target up to its window either side
+            string other_lo, other_hi;
+            int64_t ow = (other_contigs && !other_contigs->names.empty()) ? other_contigs->window : 0;
             graph->for_each_step_in_path(C, [&](step_handle_t s) {
                 handle_t h = graph->get_handle_of_step(s); int64_t l = graph->get_length(h);
                 int64_t oa = max(p, lo), ob = min(p + l, hi); if (oa < ob) removed += graph->get_sequence(h).substr(oa - p, ob - oa);
                 int64_t la = max(p, lo - fw), lb = min(p + l, lo); if (la < lb) flank_lo += graph->get_sequence(h).substr(la - p, lb - la);
                 int64_t ra = max(p, hi), rb = min(p + l, hi + fw); if (ra < rb) flank_hi += graph->get_sequence(h).substr(ra - p, rb - ra);
+                if (ow > 0) {
+                    int64_t oa2 = max(p, lo - ow), ob2 = min(p + l, lo); if (oa2 < ob2) other_lo += graph->get_sequence(h).substr(oa2 - p, ob2 - oa2);
+                    int64_t ra2 = max(p, hi), rb2 = min(p + l, hi + ow); if (ra2 < rb2) other_hi += graph->get_sequence(h).substr(ra2 - p, rb2 - ra2);
+                }
                 p += l; });
             int64_t nonN = 0; for (char c : removed) if (c != 'N' && c != 'n') ++nonN;
 
@@ -3224,6 +3376,45 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
                                                                          low_cx || low_flank_cx || chimeric || short_graft || chance_join);
             if (unverifiable || same_seq || near_identical) bad = true;
 
+            // sequence the target already has as one of its contigs outside this graph (--other-contigs): a graft
+            // that takes such a contig in whole is kept, the contig reported as moved into this record (its own
+            // record is then left out by the caller), or with --contained-contigs reject it is not made; one that
+            // puts in part of a contig without taking all of it in is not made, since moving the contig would cut it
+            vector<OtherContigMatch> other_taken;
+            string other_reason;
+            if (!bad && ow > 0 && !inserted.empty()) {
+                // the patched record around the graft, in its own orientation: C's flanks are on C's forward strand,
+                // and inserted is on the patch's
+                auto rc = [&](const string& x) { string r(x.rbegin(), x.rend()); for (char& c : r) c = comp(c); return r; };
+                string record_window = get<2>(intervals[i]) ? rc(other_hi) + inserted + rc(other_lo)
+                                                            : other_lo + inserted + other_hi;
+                vector<OtherContigMatch> matches = match_other_contigs(inserted, record_window, *other_contigs);
+                const OtherContigMatch* partial = nullptr;
+                for (const OtherContigMatch& m : matches) {
+                    if (m.contained) other_taken.push_back(m);
+                    else if (!partial) partial = &m;
+                }
+                ostringstream os; os << fixed << setprecision(1);
+                if (partial) {
+                    os << "puts in sequence the target already has in its contig " << other_contigs->names[partial->contig]
+                       << " (" << other_contigs->lengths[partial->contig] << "bp; " << 100.0 * partial->graft_share
+                       << "% of the inserted k-mers), without taking the whole contig in (" << 100.0 * partial->one_piece
+                       << "% of it in one piece of the graft and the " << other_contigs->window << "bp either side, "
+                       << 100.0 * partial->in_graft << "% of its k-mers in the graft; to take it in: >= --contained-fraction "
+                       << 100.0 * other_contigs->contained << "% and >= --duplicate-kmer-fraction " << 100.0 * other_contigs->shared
+                       << "%) (duplicate)";
+                    other_taken.clear();
+                } else if (!other_taken.empty() && other_contigs->reject) {
+                    const OtherContigMatch& m = other_taken.front();
+                    os << "puts in the target's contig " << other_contigs->names[m.contig] << " (" << other_contigs->lengths[m.contig]
+                       << "bp; " << 100.0 * m.one_piece << "% of it in one piece of the graft and the " << other_contigs->window
+                       << "bp either side), which it already has (--contained-contigs reject) (duplicate)";
+                    other_taken.clear();
+                }
+                other_reason = os.str();
+                if (!other_reason.empty()) bad = true;
+            }
+
             // record this graft for the report.  A kept graft goes to kept_this_call (the loop rescans
             // from the top after every excision, so only the final settled pass's kept grafts should be
             // reported -- avoids duplicates).  An excised graft is recorded now, since it is removed below
@@ -3244,11 +3435,28 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
                     pr.reason = "removes a duplicate: " + dup_note.str();
                     dedup_this_call.push_back(make_pair(C, make_pair(lo, hi)));
                 }
-                kept_this_call.push_back(pr); continue;
+                kept_this_call.push_back(pr);
+                // each --other-contigs contig it takes in whole, as a "moved" row right after it (a whole-contig
+                // revert later rejects these rows with the graft's, and the caller then keeps the contig)
+                for (const OtherContigMatch& m : other_taken) {
+                    PatchRecord mv;
+                    mv.type = "moved";
+                    mv.target = other_contigs->names[m.contig]; mv.target_bp = other_contigs->lengths[m.contig];
+                    mv.donor = pr.target; mv.donor_bp = pr.target_bp;
+                    mv.accepted = true;
+                    ostringstream ms; ms << fixed << setprecision(1);
+                    ms << "taken in whole by the graft at " << lo << "-" << hi << " of " << pr.target << " ("
+                       << 100.0 * m.one_piece << "% of it in one piece of the graft and the " << other_contigs->window
+                       << "bp either side, " << 100.0 * m.in_graft << "% of its k-mers in the graft): its own record is left out";
+                    mv.reason = ms.str();
+                    kept_this_call.push_back(mv);
+                }
+                continue;
             }
             {
                 ostringstream rs; rs << fixed << setprecision(1);
-                if (!patch_gap)    rs << "gap-fill excluded by --patch-types";
+                if (!other_reason.empty()) rs << other_reason;
+                else if (!patch_gap) rs << "gap-fill excluded by --patch-types";
                 else if (same_seq) rs << "donor sequence is identical to the target's: nothing to patch";
                 else if (near_identical && !whole_swap) rs << "near-identical swap: changes at most " << swap_edits
                                       << "bp (edit distance) in any " << swap_change_window
