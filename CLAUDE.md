@@ -4,10 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**panpatch** is a C++ tool that uses pangenome graphs to patch fragmented assemblies into telomere-to-telomere (T2T) chromosomes. It supports three types of patches:
+**panpatch** is a C++ tool that uses pangenome graphs to patch fragmented assemblies into telomere-to-telomere (T2T) chromosomes. It supports four types of patches:
 1. Filling gaps inside scaffolds (Ns)
 2. Scaffolding disconnected contigs
-3. Completing missing terminal telomeres (with `-T`)
+3. Completing missing terminal telomeres (on by default; `-T` additionally requires a telomere at both ends)
+4. Replacing regions QC flagged as assembly errors with donor sequence (`--error-bed`)
 
 The tool operates on chromosome graphs in `.vg` format created by minigraph-cactus, which include a reference contig (e.g., CHM13) and multiple assemblies.
 
@@ -93,7 +94,6 @@ Sample names come from minigraph-cactus seqfile (first column, without `.1/.2` h
 - `--bed FILE`: Output the patched-assembly intervals (BED); atomic
 - `-b/--exclude-bed FILE`: BED file of target assembly regions to exclude from patching (coordinates in first `-s` sample space; input filter, distinct from `--bed`)
 - `-w/--window SIZE`: Window size for identity calculation (default: 1000)
-- `-e/--default-sample`: Fallback sample if patching fails
 - `-p/--progress`: Enable progress output
 
 ## Input Requirements
@@ -108,6 +108,10 @@ Sample names come from minigraph-cactus seqfile (first column, without `.1/.2` h
 - Uncomment `//#define debug` in source files for detailed logging
 - Use `//#define ultra_debug` for extremely verbose output
 - Debug output goes to stderr
+
+### Determinism
+- Never rely on the order the graph lists paths (`for_each_path_of_sample`, `for_each_path_handle`) or the steps on a node (`for_each_step_on_handle`), nor on `unordered_map`/`unordered_set` iteration: they vary between graph implementations and libbdsg versions, and the position overlay builds its step index in parallel
+- Get a sample's paths with `sample_paths()` (sorted by name), sort other path lists with `sort_paths_by_name()`, and walk per-contig maps in output order (`paths_in_order()`). Tie-breaks between equally-ranked choices must use a stable key (path name, then offset along the path)
 
 ### Algorithm Limitations
 - Reference-dependent: If graph doesn't align contigs to reference, no anchors will be found
