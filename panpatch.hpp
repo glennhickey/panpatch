@@ -46,6 +46,47 @@ void add_no_patch_sequence(const std::string& seq, NoPatch& no_patch);
 // no_patch->window-bp windows; -1 when s has too few to judge (or no_patch is empty)
 double no_patch_fraction(const std::string& s, const NoPatch* no_patch);
 
+// The target's contigs outside these graphs (--other-contigs), as (sampled, canonical) 31-mers.  minigraph-cactus
+// bins each of the target's contigs too small to be a chromosome into one unplaced graph (chrOther), apart from the
+// chromosome graph a gap fill is made in, so the gap fill cannot see a small contig that already holds the sequence
+// it puts in.  An interior graft whose inserted sequence shares at least `shared` of its k-mers with one of them
+// puts in sequence the target already has.  When the contig lies in one piece of the patched record (the graft and
+// `window` bp of the target either side) over at least `contained` of its length, and the graft itself holds at
+// least `shared` of its k-mers, the graft takes the contig in whole: it is kept, with a "moved" report row naming the
+// contig, whose own record the caller leaves out (or, with `reject`, it is not made).  A graft that puts in part of a
+// contig without taking all of it in is not made: moving the contig would cut it.  "In one piece" is judged on their
+// sampled k-mers: that share of the contig's must have a copy on one diagonal of the record, on either strand.  The
+// k-mers alone could be in the record in scattered copies (a segmental duplication), which the contig would hold in an
+// order, or a number, the record does not
+struct OtherContigs {
+    std::vector<std::string> names;                                // in file order
+    std::vector<int64_t> lengths;
+    // each contig's sampled k-mers in order along it: (start, hash, whether the k-mer, not its reverse complement, is
+    // the canonical one)
+    std::vector<std::vector<std::tuple<int64_t, uint64_t, bool>>> kmers;
+    std::unordered_map<uint64_t, std::vector<int32_t>> index;      // a k-mer -> the contigs with it, in file order
+    double contained = 0.95;
+    double shared = 0.5;
+    int64_t window = 1000000;
+    bool reject = false;
+};
+// load a (plaintext) FASTA of the target's other contigs; returns the number of contigs read, -1 on error
+int64_t load_other_contigs(const std::string& path, OtherContigs& other);
+// one of the target's other contigs that a graft puts in sequence of
+struct OtherContigMatch {
+    int32_t contig = -1;     // index in OtherContigs
+    double graft_share = 0;  // of the graft's distinct sampled k-mers, the fraction the contig has
+    double in_graft = 0;     // of the contig's distinct sampled k-mers, the fraction in the graft
+    double one_piece = 0;    // the fraction of the contig's sampled k-mers in one piece of the graft and the window either side
+    bool contained = false;  // taken in whole: one_piece >= other.contained and in_graft >= other.shared
+};
+// the other contigs that share at least other.shared of a graft's inserted k-mers, in file order; none when the
+// graft is too short to judge.  record_window: the patched record over the graft and up to other.window bp either
+// side, in the record's own orientation (the target's flank either side, reverse-complemented if the target contig
+// is threaded in reverse, around the inserted sequence)
+std::vector<OtherContigMatch> match_other_contigs(const std::string& inserted, const std::string& record_window,
+                                                  const OtherContigs& other);
+
 // Path order.  panpatch never relies on the order in which the graph lists paths, or the steps on a
 // node: that order belongs to the graph implementation, it changes between libbdsg versions, and the
 // position overlay builds it in parallel (so it can even change with the thread count).  Paths are
@@ -190,7 +231,8 @@ vector<tuple<step_handle_t, step_handle_t, bool>> extend_to_telomeres(const Path
 struct PatchRecord {
     std::string chrom;
     int64_t hap = 0;
-    std::string type;            // "telomere" | "gap-fill" | "scaffold" | "passthrough"
+    std::string type;            // "telomere" | "gap-fill" | "scaffold" | "passthrough" | "moved" (an --other-contigs
+                                 // contig a gap fill takes in whole: target is that contig, donor the patched one)
     std::string target;          // target contig name
     int64_t target_bp = 0;
     std::string donor = ".";     // donor contig name
@@ -313,7 +355,11 @@ void excise_bad_interior_grafts(const PathHandleGraph* graph,
                                 int64_t max_chance_anchor = 0,
                                 // measure min_swap_change in windows of this many bp of the replaced sequence
                                 // (--swap-change-window; 0: over the whole swap)
-                                int64_t swap_change_window = 0);
+                                int64_t swap_change_window = 0,
+                                // the target's contigs outside this graph (--other-contigs): a graft that takes one
+                                // in whole is kept with a "moved" row (or not made, with --contained-contigs reject),
+                                // one that puts in part of one is not made
+                                const OtherContigs* other_contigs = nullptr);
 
 // return the input intervals unmodified if it failed to find a reasonable patch
 bool revert_bad_patch(const PathHandleGraph* graph,
